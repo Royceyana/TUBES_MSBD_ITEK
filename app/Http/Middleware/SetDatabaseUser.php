@@ -12,6 +12,8 @@ use Symfony\Component\HttpFoundation\Response;
  *    pemotongan stok untuk mencatat pelaku). Kosong untuk tamu.
  * 2. Bila DB_SET_ROLE=true: menjalankan SET ROLE kafe_web_<peran> selama request, lalu RESET ROLE,
  *    sehingga akses database mengikuti hak peran (admin/kasir/dapur/waitress/owner).
+ *    Tidak dijalankan untuk peran yang punya koneksi sendiri (database.role_connections), karena
+ *    RoleDatabaseConnection sudah memakai akun database milik peran itu.
  *
  * Tamu (halaman login, beranda publik) tetap memakai akun koneksi apa adanya. Sesi disimpan oleh
  * StartSession setelah middleware ini selesai, yaitu sudah kembali ke akun koneksi.
@@ -45,7 +47,7 @@ class SetDatabaseUser
 
     private function webRole(?string $appRole): ?string
     {
-        if (! config('database.set_role') || $appRole === null) {
+        if (! config('database.set_role') || $appRole === null || isset(config('database.role_connections', [])[$appRole])) {
             return null;
         }
 

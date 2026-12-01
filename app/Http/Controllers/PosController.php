@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\Transaction;
 use App\Services\StockService;
+use App\Support\DbMessage;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -109,43 +110,20 @@ class PosController extends Controller
         $tableNo = $isDineIn ? trim((string) $data['table_no']) : null;   // bawa pulang: tanpa meja
 
         $qtyByMenu = collect($data['items'])->groupBy('menu_id')->map(fn ($rows) => (int) $rows->sum('qty'));
+        $items = $qtyByMenu->map(fn ($qty, $menuId) => ['menu_id' => (int) $menuId, 'qty' => (int) $qty])->values()->all();
 
-        $menus = DB::table('menus')->whereIn('id', $qtyByMenu->keys())->where('status', 'active')->get()->keyBy('id');
-
-        if ($menus->count() !== $qtyByMenu->count()) {
-            throw ValidationException::withMessages(['items' => 'Ada menu yang sudah tidak aktif. Muat ulang halaman kasir.']);
+        // Menu aktif, jumlah, dan stok bahan diperiksa di dalam prosedur sp_create_order (satu transaksi:
+        // header + rincian tersimpan semua atau batal semua). Harga diambil trigger dari tabel menus.
+        try {
+            $created = DB::transaction(fn () => DB::selectOne(
+                'CALL sp_create_order(?::integer, ?::text, ?::text, ?::jsonb, NULL::integer)',
+                [Auth::id(), $data['order_type'], $tableNo, json_encode($items)]
+            ));
+        } catch (QueryException $e) {
+            throw ValidationException::withMessages(['items' => DbMessage::from($e, 'Pesanan gagal disimpan.')]);
         }
 
-        $availability = $this->stock->availability();
-        foreach ($qtyByMenu as $menuId => $qty) {
-            $a = $availability[(int) $menuId] ?? ['available' => true, 'portions' => null];
-            if (! $a['available'] || ($a['portions'] !== null && $a['portions'] < $qty)) {
-                throw ValidationException::withMessages([
-                    'items' => "Stok bahan untuk \"{$menus[$menuId]->name}\" tidak cukup (tersisa ".($a['portions'] ?? 0).' porsi).',
-                ]);
-            }
-        }
-
-        $transaction = DB::transaction(function () use ($data, $tableNo, $qtyByMenu, $menus) {
-            $t = Transaction::create([
-                'user_id' => Auth::id(),
-                'status' => Transaction::STATUS_PENDING,
-                'order_status' => 'waiting',
-                'order_type' => $data['order_type'],
-                'table_no' => $tableNo,
-                'transaction_date' => now(),
-            ]);
-
-            foreach ($qtyByMenu as $menuId => $qty) {
-                $t->details()->create([
-                    'menu_id' => (int) $menuId,
-                    'qty' => $qty,
-                    'subtotal' => (int) $menus[$menuId]->price * $qty,
-                ]);
-            }
-
-            return $t;
-        });
+        $transaction = Transaction::findOrFail($created->p_trx_id);
 
         return redirect()->route('kasir.orders.pay', $transaction)
             ->with('success', "Pesanan {$transaction->number} tersimpan. Lanjut ke pembayaran.");
@@ -166,8 +144,8 @@ class PosController extends Controller
     }
 
     /**
-     * pending -> completed. Diskon (jika ada) disimpan lebih dulu: trigger menghitung ulang total.
-     * UPDATE bersyarat (status = pending) mencegah bayar dua kali; semuanya satu transaksi DB.
+     * pending -> completed lewat prosedur sp_pay_order. Diskon (jika ada) disimpan lebih dulu: trigger menghitung
+     * ulang total. Baris dikunci (FOR UPDATE) dan status dicek, sehingga tidak bisa bayar dua kali.
      */
     public function pay(Request $request, Transaction $transaction): RedirectResponse
     {
@@ -184,28 +162,22 @@ class PosController extends Controller
             throw ValidationException::withMessages(['discount_value' => 'Diskon persen maksimal 100.']);
         }
 
-        $paid = DB::transaction(function () use ($transaction, $data, $type, $value) {
-            $locked = Transaction::where('id', $transaction->id)->where('status', Transaction::STATUS_PENDING)->lockForUpdate()->first();
-            if (! $locked) {
-                throw ValidationException::withMessages(['order' => 'Pesanan ini sudah dibayar atau dibatalkan.']);
-            }
+        // Diskon + pembayaran dijalankan prosedur sp_pay_order dalam satu transaksi; bila uang tunai kurang,
+        // prosedur memicu RAISE EXCEPTION sehingga diskon yang baru disimpan ikut dibatalkan.
+        $isCash = $data['payment_method'] === 'cash';
+        try {
+            $result = DB::transaction(fn () => DB::selectOne(
+                'CALL sp_pay_order(?::integer, ?::text, ?::integer, ?::text, ?::numeric, ?::numeric, NULL::numeric)',
+                [$transaction->id, $data['payment_method'], Auth::id(), $type, $value, $isCash ? (int) ($data['paid'] ?? 0) : null]
+            ));
+        } catch (QueryException $e) {
+            $message = DbMessage::from($e, 'Pembayaran gagal diproses.');
+            $field = str_contains($message, 'Uang diterima') ? 'paid' : (str_contains($message, 'Diskon') ? 'discount_value' : 'order');
+            throw ValidationException::withMessages([$field => $message]);
+        }
 
-            // Trigger fn_apply_discount menghitung discount_amount dan total.
-            $locked->update(['discount_type' => $type, 'discount_value' => $value]);
-            $total = (int) $locked->fresh()->total;
-            $paid = $total;
-
-            if ($data['payment_method'] === 'cash') {
-                $paid = (int) ($data['paid'] ?? 0);
-                if ($paid < $total) {
-                    throw ValidationException::withMessages(['paid' => 'Uang diterima kurang dari total pembayaran.']);
-                }
-            }
-
-            $locked->update(['status' => Transaction::STATUS_PAID, 'payment_method' => $data['payment_method']]);
-
-            return $paid;
-        });
+        $total = (int) $result->p_total;
+        $paid = $isCash ? (int) ($data['paid'] ?? 0) : $total;
 
         // Uang diterima/kembalian tidak disimpan di database, hanya ditampilkan di struk pertama.
         return redirect()->route('kasir.orders.receipt', $transaction)
@@ -238,7 +210,7 @@ class PosController extends Controller
             return redirect()->route('kasir.pos')->withErrors(['order' => 'Pesanan ini sudah dibatalkan, tidak ada struk.']);
         }
 
-        $transaction->load('details.menu', 'user');
+        $transaction->load('details.menu', 'user:id,name');
         $total = (int) $transaction->total;
         $paid = session('paid');
 

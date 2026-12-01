@@ -26,6 +26,8 @@
         <env name="DB_CONNECTION" value="pgsql"/>
         <env name="DB_DATABASE" value="kafe_kaleng"/>
         <env name="DB_URL" value=""/>
+        <!-- Test memakai satu koneksi (dibungkus transaksi), jadi mode per peran dan SET ROLE dimatikan. -->
+        <env name="DB_SET_ROLE" value="false"/>
         <env name="MAIL_MAILER" value="array"/>
         <env name="QUEUE_CONNECTION" value="sync"/>
         <env name="SESSION_DRIVER" value="array"/>

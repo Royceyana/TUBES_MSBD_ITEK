@@ -112,9 +112,14 @@ class OwnerController extends Controller
     {
         [$from, $to] = $this->range($request);
 
-        $days = $this->sales()->whereBetween('transaction_date', [$from, $to])
-            ->selectRaw('transaction_date::date as date, count(*) as count, coalesce(sum(discount_amount),0) as discount, coalesce(sum(total),0) as total')
-            ->groupBy('date')->orderBy('date')->get();
+        // Rekap per hari dihitung fungsi fn_sales_report (penjualan, diskon, omzet, HPP, laba kotor).
+        $days = collect(DB::select('SELECT * FROM fn_sales_report(?::date, ?::date)', [$from->toDateString(), $to->toDateString()]))
+            ->map(fn ($r) => (object) [
+                'date' => $r->tanggal,
+                'count' => (int) $r->jumlah_transaksi,
+                'discount' => $r->diskon,
+                'total' => $r->omzet,
+            ]);
 
         $items = DB::table('transaction_details as d')
             ->join('transactions as t', 't.id', '=', 'd.transaction_id')
@@ -145,15 +150,12 @@ class OwnerController extends Controller
     {
         [$from, $to] = $this->range($request);
 
-        $rows = DB::table('transaction_details as d')
-            ->join('transactions as t', 't.id', '=', 'd.transaction_id')
-            ->join('menus as m', 'm.id', '=', 'd.menu_id')
-            ->leftJoin('v_menu_hpp as h', 'h.menu_id', '=', 'm.id')
-            ->where('t.status', 'completed')
-            ->whereBetween('t.transaction_date', [$from, $to])
-            ->groupBy('m.id', 'm.name')
-            ->orderByDesc(DB::raw('sum(d.subtotal)'))
-            ->get(['m.name', DB::raw('sum(d.qty)::int as qty'), DB::raw('sum(d.subtotal) as revenue'), DB::raw('sum(d.qty) * coalesce(max(h.hpp),0) as cogs')]);
+        // Penjualan per menu per hari dari view v_sales_by_menu_daily (HPP sudah dihitung di view).
+        $rows = DB::table('v_sales_by_menu_daily')
+            ->whereBetween('tanggal', [$from->toDateString(), $to->toDateString()])
+            ->groupBy('menu_id', 'name')
+            ->orderByDesc(DB::raw('sum(pendapatan)'))
+            ->get(['name', DB::raw('sum(qty_terjual)::int as qty'), DB::raw('sum(pendapatan) as revenue'), DB::raw('sum(hpp_total) as cogs')]);
 
         $pl = [
             'gross' => (int) $rows->sum('revenue'),
@@ -176,8 +178,9 @@ class OwnerController extends Controller
     {
         [$from, $to] = $this->range($request);
 
-        $moves = DB::table('stock_movements')->whereBetween('created_at', [$from, $to])
-            ->selectRaw("ingredient_id, sum(case when type='in' then qty else 0 end) as qin, sum(case when type='out' then qty else 0 end) as qout")
+        // Arus stok masuk/keluar per bahan dari view v_stock_flow_daily.
+        $moves = DB::table('v_stock_flow_daily')->whereBetween('tanggal', [$from->toDateString(), $to->toDateString()])
+            ->selectRaw('ingredient_id, sum(qty_masuk) as qin, sum(qty_keluar) as qout')
             ->groupBy('ingredient_id')->get()->keyBy('ingredient_id');
 
         $rows = DB::table('v_ingredient_stock')->orderBy('name')->get()->map(function ($i) use ($moves) {

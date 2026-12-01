@@ -146,6 +146,21 @@ php artisan key:generate
 php artisan config:clear
 ```
 
+#### Koneksi database per peran
+
+Seperti pola proyek Cerita Cireng, tiap peran
+(admin, kasir, dapur, waitress, owner) terhubung ke PostgreSQL memakai akun login sendiri
+(`admin_kafe`, `staff_kasir`, `staff_chef`, `staff_waitress`, `owner_kafe`). Langkahnya:
+
+1. Jalankan `database/sql/2026_11_17_roles.sql` dan `database/sql/2026_11_17_set_role_support.sql` sebagai `postgres`.
+2. Atur kata sandi kelima akun (salin `2026_11_17_roles_passwords.sql.example` ke luar repo, ganti kata sandinya).
+3. Jalankan `database/sql/2026_11_29_role_connections.sql` agar tiap akun menjadi anggota role `kafe_web_<peran>`.
+4. Isi `DB_ROLE_*_PASSWORD` di `.env`, lalu `php artisan config:clear`.
+
+Koneksi `DB_CONNECTION` (akun aplikasi) tetap dipakai untuk tamu, proses login, cache, queue, dan session.
+Peran yang punya koneksi sendiri tidak memakai `SET ROLE`. Akun peran wajib sudah dibuat dan password-nya diisi,
+karena pengguna yang login akan langsung memakai akun itu.
+
 ### 4. Migrasi (tanpa seeding)
 
 ```bash

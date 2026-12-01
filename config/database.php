@@ -121,6 +121,78 @@ return [
             'sslmode' => env('DB_SSLMODE', 'prefer'),
         ],
 
+        // Koneksi per peran. Tiap peran login ke PostgreSQL dengan akun sendiri;
+        // hak aksesnya mengikuti role kafe_web_<peran> (lihat database/sql/2026_11_29_role_connections.sql).
+        'pgsql_peran_admin' => [
+            'driver' => 'pgsql',
+            'host' => env('DB_HOST', '127.0.0.1'),
+            'port' => env('DB_PORT', '5432'),
+            'database' => env('DB_DATABASE', 'laravel'),
+            'username' => env('DB_ROLE_ADMIN_USERNAME', 'admin_kafe'),
+            'password' => env('DB_ROLE_ADMIN_PASSWORD', ''),
+            'charset' => env('DB_CHARSET', 'utf8'),
+            'prefix' => '',
+            'prefix_indexes' => true,
+            'search_path' => 'public',
+            'sslmode' => env('DB_SSLMODE', 'prefer'),
+        ],
+
+        'pgsql_peran_kasir' => [
+            'driver' => 'pgsql',
+            'host' => env('DB_HOST', '127.0.0.1'),
+            'port' => env('DB_PORT', '5432'),
+            'database' => env('DB_DATABASE', 'laravel'),
+            'username' => env('DB_ROLE_KASIR_USERNAME', 'staff_kasir'),
+            'password' => env('DB_ROLE_KASIR_PASSWORD', ''),
+            'charset' => env('DB_CHARSET', 'utf8'),
+            'prefix' => '',
+            'prefix_indexes' => true,
+            'search_path' => 'public',
+            'sslmode' => env('DB_SSLMODE', 'prefer'),
+        ],
+
+        'pgsql_peran_dapur' => [
+            'driver' => 'pgsql',
+            'host' => env('DB_HOST', '127.0.0.1'),
+            'port' => env('DB_PORT', '5432'),
+            'database' => env('DB_DATABASE', 'laravel'),
+            'username' => env('DB_ROLE_DAPUR_USERNAME', 'staff_chef'),
+            'password' => env('DB_ROLE_DAPUR_PASSWORD', ''),
+            'charset' => env('DB_CHARSET', 'utf8'),
+            'prefix' => '',
+            'prefix_indexes' => true,
+            'search_path' => 'public',
+            'sslmode' => env('DB_SSLMODE', 'prefer'),
+        ],
+
+        'pgsql_peran_waitress' => [
+            'driver' => 'pgsql',
+            'host' => env('DB_HOST', '127.0.0.1'),
+            'port' => env('DB_PORT', '5432'),
+            'database' => env('DB_DATABASE', 'laravel'),
+            'username' => env('DB_ROLE_WAITRESS_USERNAME', 'staff_waitress'),
+            'password' => env('DB_ROLE_WAITRESS_PASSWORD', ''),
+            'charset' => env('DB_CHARSET', 'utf8'),
+            'prefix' => '',
+            'prefix_indexes' => true,
+            'search_path' => 'public',
+            'sslmode' => env('DB_SSLMODE', 'prefer'),
+        ],
+
+        'pgsql_peran_owner' => [
+            'driver' => 'pgsql',
+            'host' => env('DB_HOST', '127.0.0.1'),
+            'port' => env('DB_PORT', '5432'),
+            'database' => env('DB_DATABASE', 'laravel'),
+            'username' => env('DB_ROLE_OWNER_USERNAME', 'owner_kafe'),
+            'password' => env('DB_ROLE_OWNER_PASSWORD', ''),
+            'charset' => env('DB_CHARSET', 'utf8'),
+            'prefix' => '',
+            'prefix_indexes' => true,
+            'search_path' => 'public',
+            'sslmode' => env('DB_SSLMODE', 'prefer'),
+        ],
+
         'sqlsrv' => [
             'driver' => 'sqlsrv',
             'url' => env('DB_URL'),
@@ -164,6 +236,24 @@ return [
         'dapur' => 'kafe_web_dapur',
         'waitress' => 'kafe_web_waitress',
         'owner' => 'kafe_web_owner',
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Koneksi database per peran
+    |--------------------------------------------------------------------------
+    | Middleware RoleDatabaseConnection mengganti koneksi default ke koneksi milik peran pengguna
+    | yang login (admin/kasir/dapur/waitress/owner), sehingga tiap peran memakai akun PostgreSQL
+    | sendiri. Tamu dan proses login tetap memakai koneksi DB_CONNECTION (akun aplikasi).
+    | Akun dan hak aksesnya dibuat MANUAL lewat database/sql/2026_11_17_roles.sql dan
+    | database/sql/2026_11_29_role_connections.sql. Peran yang terdaftar di sini tidak lagi memakai SET ROLE.
+    */
+    'role_connections' => [
+        'admin' => 'pgsql_peran_admin',
+        'kasir' => 'pgsql_peran_kasir',
+        'dapur' => 'pgsql_peran_dapur',
+        'waitress' => 'pgsql_peran_waitress',
+        'owner' => 'pgsql_peran_owner',
     ],
 
     'migrations' => [

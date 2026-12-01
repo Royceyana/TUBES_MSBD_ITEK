@@ -8,8 +8,8 @@
 --
 --   Akun login (dipakai program)          Group role (diberikan ke akun SQL manual)
 --   kafe_app      aplikasi Laravel        kafe_role_admin, kafe_role_kasir, kafe_role_dapur,
---   kafe_report   laporan baca-saja       kafe_role_waitress, kafe_role_owner
---   kafe_auditor  pemeriksa audit log     contoh: CREATE ROLE budi LOGIN IN ROLE kafe_role_kasir;
+--                                         kafe_role_waitress, kafe_role_owner
+--                                         contoh: CREATE ROLE budi LOGIN IN ROLE kafe_role_kasir;
 --   Akun per peran (akses langsung lewat SQL client, hak diwarisi dari group role-nya):
 --   owner_kafe, admin_kafe, staff_kasir, staff_chef, staff_waitress
 -- =====================================================================================
@@ -18,7 +18,7 @@
 DO $$
 DECLARE r text;
 BEGIN
-    FOREACH r IN ARRAY ARRAY['kafe_app', 'kafe_report', 'kafe_auditor'] LOOP
+    FOREACH r IN ARRAY ARRAY['kafe_app'] LOOP
         IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
             EXECUTE format('CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION', r);
         END IF;
@@ -32,8 +32,6 @@ BEGIN
 END $$;
 
 COMMENT ON ROLE kafe_app          IS 'Akun runtime aplikasi Laravel: DML terbatas, tanpa DDL, tanpa DELETE data transaksi.';
-COMMENT ON ROLE kafe_report       IS 'Akun laporan: hanya SELECT pada view laporan (tanpa data akun).';
-COMMENT ON ROLE kafe_auditor      IS 'Akun pemeriksa: hanya membaca audit log dan riwayat stok.';
 COMMENT ON ROLE kafe_role_admin   IS 'Group role admin: semua prosedur + view master/laporan.';
 COMMENT ON ROLE kafe_role_kasir   IS 'Group role kasir: buat/bayar/batal pesanan lewat prosedur.';
 COMMENT ON ROLE kafe_role_dapur   IS 'Group role dapur: ubah tahap pesanan, opname dan restock.';
@@ -49,12 +47,12 @@ COMMENT ON ROLE kafe_web_owner    IS 'Konteks SET ROLE aplikasi untuk owner: lap
 DO $$
 BEGIN
     EXECUTE format('REVOKE ALL ON DATABASE %I FROM PUBLIC', current_database());
-    EXECUTE format('GRANT CONNECT ON DATABASE %I TO kafe_app, kafe_report, kafe_auditor, kafe_role_admin, '
+    EXECUTE format('GRANT CONNECT ON DATABASE %I TO kafe_app, kafe_role_admin, '
                    'kafe_role_kasir, kafe_role_dapur, kafe_role_waitress, kafe_role_owner', current_database());
 END $$;
 
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
-GRANT USAGE ON SCHEMA public TO kafe_app, kafe_report, kafe_auditor, kafe_role_admin, kafe_role_kasir,
+GRANT USAGE ON SCHEMA public TO kafe_app, kafe_role_admin, kafe_role_kasir,
                                  kafe_role_dapur, kafe_role_waitress, kafe_role_owner,
                                  kafe_web_admin, kafe_web_kasir, kafe_web_dapur, kafe_web_waitress, kafe_web_owner;
 
@@ -72,9 +70,9 @@ BEGIN
 END $$;
 
 -- ---- 3. Reset hak lama ---------------------------------------------------------------
-REVOKE ALL ON ALL TABLES    IN SCHEMA public FROM kafe_app, kafe_report, kafe_auditor, kafe_role_admin,
+REVOKE ALL ON ALL TABLES    IN SCHEMA public FROM kafe_app, kafe_role_admin,
     kafe_role_kasir, kafe_role_dapur, kafe_role_waitress, kafe_role_owner, kafe_web_admin, kafe_web_kasir, kafe_web_dapur, kafe_web_waitress, kafe_web_owner;
-REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM kafe_app, kafe_report, kafe_auditor, kafe_role_admin,
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM kafe_app, kafe_role_admin,
     kafe_role_kasir, kafe_role_dapur, kafe_role_waitress, kafe_role_owner, kafe_web_admin, kafe_web_kasir, kafe_web_dapur, kafe_web_waitress, kafe_web_owner;
 -- Kolom: REVOKE ALL ON TABLE di atas ikut mencabut hak tingkat kolom.
 
@@ -98,28 +96,23 @@ REVOKE ALL ON SEQUENCE audit_logs_id_seq FROM kafe_app;
 
 GRANT EXECUTE ON FUNCTION fn_stock_adjust_to(integer, numeric, integer, text) TO kafe_app;
 GRANT EXECUTE ON FUNCTION fn_sales_report(date, date), fn_menu_portions(integer), fn_order_number(integer) TO kafe_app;
-GRANT EXECUTE ON PROCEDURE sp_create_order(integer, text, jsonb, integer),
-                           sp_pay_order(integer, text, integer, text, numeric),
+GRANT EXECUTE ON PROCEDURE sp_create_order(integer, text, text, jsonb, integer),
+                           sp_pay_order(integer, text, integer, text, numeric, numeric, numeric),
                            sp_cancel_order(integer, integer, text),
                            sp_set_order_status(integer, text, integer),
                            sp_restock(integer, numeric, integer, text),
                            sp_stock_opname(integer, numeric, integer, text, numeric) TO kafe_app;
 
--- ---- 5. kafe_report dan kafe_auditor --------------------------------------------------
-GRANT SELECT ON v_sales_daily, v_sales_by_menu, v_menu_hpp, v_ingredient_stock, v_menu_availability,
-                v_transaction_summary TO kafe_report;
-GRANT EXECUTE ON FUNCTION fn_sales_report(date, date) TO kafe_report;
-
-GRANT SELECT ON audit_logs, v_audit_log, v_stock_history, v_user_public TO kafe_auditor;
+-- ---- 5. (tidak dipakai) ---------------------------------------------------------------
 
 -- ---- 6. Group role per peran aplikasi (hanya lewat view dan prosedur) -----------------
 GRANT SELECT ON v_menu_availability, v_order_queue, v_transaction_summary TO kafe_role_kasir;
-GRANT EXECUTE ON PROCEDURE sp_create_order(integer, text, jsonb, integer),
-                           sp_pay_order(integer, text, integer, text, numeric),
+GRANT EXECUTE ON PROCEDURE sp_create_order(integer, text, text, jsonb, integer),
+                           sp_pay_order(integer, text, integer, text, numeric, numeric, numeric),
                            sp_cancel_order(integer, integer, text) TO kafe_role_kasir;
 
 GRANT SELECT ON v_menu_availability, v_order_queue TO kafe_role_waitress;
-GRANT EXECUTE ON PROCEDURE sp_create_order(integer, text, jsonb, integer),
+GRANT EXECUTE ON PROCEDURE sp_create_order(integer, text, text, jsonb, integer),
                            sp_set_order_status(integer, text, integer) TO kafe_role_waitress;
 
 GRANT SELECT ON v_order_queue, v_ingredient_stock, v_menu_availability, v_stock_history TO kafe_role_dapur;
@@ -130,8 +123,8 @@ GRANT EXECUTE ON PROCEDURE sp_set_order_status(integer, text, integer),
 GRANT SELECT ON v_sales_daily, v_sales_by_menu, v_menu_hpp, v_ingredient_stock, v_menu_availability,
                 v_transaction_summary, v_order_queue, v_stock_history, v_user_public, v_audit_log TO kafe_role_admin;
 GRANT EXECUTE ON FUNCTION fn_sales_report(date, date) TO kafe_role_admin, kafe_role_owner;
-GRANT EXECUTE ON PROCEDURE sp_create_order(integer, text, jsonb, integer),
-                           sp_pay_order(integer, text, integer, text, numeric),
+GRANT EXECUTE ON PROCEDURE sp_create_order(integer, text, text, jsonb, integer),
+                           sp_pay_order(integer, text, integer, text, numeric, numeric, numeric),
                            sp_cancel_order(integer, integer, text),
                            sp_set_order_status(integer, text, integer),
                            sp_restock(integer, numeric, integer, text),
@@ -142,14 +135,8 @@ GRANT SELECT ON v_sales_daily, v_sales_by_menu, v_menu_hpp, v_ingredient_stock,
 
 -- ---- 7. Batas penggunaan ---------------------------------------------------------------
 ALTER ROLE kafe_app     SET search_path = public;
-ALTER ROLE kafe_report  SET search_path = public;
-ALTER ROLE kafe_auditor SET search_path = public;
 ALTER ROLE kafe_app     SET statement_timeout = '30s';
 ALTER ROLE kafe_app     SET idle_in_transaction_session_timeout = '60s';
-ALTER ROLE kafe_report  SET statement_timeout = '15s';
-ALTER ROLE kafe_auditor SET statement_timeout = '15s';
-ALTER ROLE kafe_report  CONNECTION LIMIT 5;
-ALTER ROLE kafe_auditor CONNECTION LIMIT 3;
 
 -- ---- 8. Akun login per peran (anggota group role) -----------------------------------------
 DO $$
@@ -186,7 +173,8 @@ GRANT SELECT (id), UPDATE (remember_token, updated_at) ON users
     TO kafe_web_admin, kafe_web_kasir, kafe_web_dapur, kafe_web_waitress, kafe_web_owner;
 
 -- Kasir (PosController)
-GRANT SELECT ON categories, menus, transactions, transaction_details, users, v_menu_availability TO kafe_web_kasir;
+GRANT SELECT ON categories, menus, transactions, transaction_details, v_menu_availability TO kafe_web_kasir;
+GRANT SELECT (id, name) ON users TO kafe_web_kasir;   -- hanya nama kasir untuk struk, tanpa hash kata sandi
 GRANT INSERT ON transactions, transaction_details TO kafe_web_kasir;
 GRANT UPDATE (status, payment_method, discount_type, discount_value) ON transactions TO kafe_web_kasir;
 
@@ -235,7 +223,6 @@ GRANT SELECT ON v_order_lines                                          TO kafe_r
 GRANT SELECT ON v_sales_by_menu_daily, v_stock_flow_daily              TO kafe_role_owner;
 GRANT SELECT ON v_sales_by_menu_daily, v_stock_flow_daily, v_admin_summary,
                 v_transaction_history, v_order_lines, v_menu_recipe    TO kafe_role_admin;
-GRANT SELECT ON v_sales_by_menu_daily, v_stock_flow_daily              TO kafe_report;
 
 -- Sequence untuk INSERT (id otomatis).
 DO $$
