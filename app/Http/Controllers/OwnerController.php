@@ -2,12 +2,12 @@
 
 namespace App\Http\Controllers;
 
-use App\Support\XlsxExport;
+use App\Support\PdfReport;
 use Illuminate\Http\Request;
+use Illuminate\Http\Response;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\View\View;
-use Symfony\Component\HttpFoundation\BinaryFileResponse;
 
 /** Laporan pemilik. Hanya transaksi berstatus completed yang dihitung sebagai penjualan. */
 class OwnerController extends Controller
@@ -108,18 +108,13 @@ class OwnerController extends Controller
         return [$from->startOfDay(), $to->endOfDay()];
     }
 
-    public function sales_report(Request $request): View|BinaryFileResponse
+    public function sales_report(Request $request): View|Response
     {
         [$from, $to] = $this->range($request);
 
-        // Rekap per hari dihitung fungsi fn_sales_report (penjualan, diskon, omzet, HPP, laba kotor).
-        $days = collect(DB::select('SELECT * FROM fn_sales_report(?::date, ?::date)', [$from->toDateString(), $to->toDateString()]))
-            ->map(fn ($r) => (object) [
-                'date' => $r->tanggal,
-                'count' => (int) $r->jumlah_transaksi,
-                'discount' => $r->diskon,
-                'total' => $r->omzet,
-            ]);
+        $days = $this->sales()->whereBetween('transaction_date', [$from, $to])
+            ->selectRaw('transaction_date::date as date, count(*) as count, coalesce(sum(discount_amount),0) as discount, coalesce(sum(total),0) as total')
+            ->groupBy('date')->orderBy('date')->get();
 
         $items = DB::table('transaction_details as d')
             ->join('transactions as t', 't.id', '=', 'd.transaction_id')
@@ -146,16 +141,19 @@ class OwnerController extends Controller
     }
 
     /** Laba kotor = penjualan bersih (setelah diskon) - HPP (qty x biaya bahan per resep, dari view v_menu_hpp). */
-    public function profit_report(Request $request): View|BinaryFileResponse
+    public function profit_report(Request $request): View|Response
     {
         [$from, $to] = $this->range($request);
 
-        // Penjualan per menu per hari dari view v_sales_by_menu_daily (HPP sudah dihitung di view).
-        $rows = DB::table('v_sales_by_menu_daily')
-            ->whereBetween('tanggal', [$from->toDateString(), $to->toDateString()])
-            ->groupBy('menu_id', 'name')
-            ->orderByDesc(DB::raw('sum(pendapatan)'))
-            ->get(['name', DB::raw('sum(qty_terjual)::int as qty'), DB::raw('sum(pendapatan) as revenue'), DB::raw('sum(hpp_total) as cogs')]);
+        $rows = DB::table('transaction_details as d')
+            ->join('transactions as t', 't.id', '=', 'd.transaction_id')
+            ->join('menus as m', 'm.id', '=', 'd.menu_id')
+            ->leftJoin('v_menu_hpp as h', 'h.menu_id', '=', 'm.id')
+            ->where('t.status', 'completed')
+            ->whereBetween('t.transaction_date', [$from, $to])
+            ->groupBy('m.id', 'm.name')
+            ->orderByDesc(DB::raw('sum(d.subtotal)'))
+            ->get(['m.name', DB::raw('sum(d.qty)::int as qty'), DB::raw('sum(d.subtotal) as revenue'), DB::raw('sum(d.qty) * coalesce(max(h.hpp),0) as cogs')]);
 
         $pl = [
             'gross' => (int) $rows->sum('revenue'),
@@ -174,13 +172,12 @@ class OwnerController extends Controller
         ]);
     }
 
-    public function stock_report(Request $request): View|BinaryFileResponse
+    public function stock_report(Request $request): View|Response
     {
         [$from, $to] = $this->range($request);
 
-        // Arus stok masuk/keluar per bahan dari view v_stock_flow_daily.
-        $moves = DB::table('v_stock_flow_daily')->whereBetween('tanggal', [$from->toDateString(), $to->toDateString()])
-            ->selectRaw('ingredient_id, sum(qty_masuk) as qin, sum(qty_keluar) as qout')
+        $moves = DB::table('stock_movements')->whereBetween('created_at', [$from, $to])
+            ->selectRaw("ingredient_id, sum(case when type='in' then qty else 0 end) as qin, sum(case when type='out' then qty else 0 end) as qout")
             ->groupBy('ingredient_id')->get()->keyBy('ingredient_id');
 
         $rows = DB::table('v_ingredient_stock')->orderBy('name')->get()->map(function ($i) use ($moves) {
@@ -197,140 +194,138 @@ class OwnerController extends Controller
         return view('owner.report-stock', ['rows' => $rows, 'from' => $from->toDateString(), 'to' => $to->toDateString()]);
     }
 
-    // ---------- Ekspor spreadsheet (.xlsx) untuk tombol "Cetak" ----------
+    // ---------- Cetak PDF (pratinjau + unduh) untuk tombol "Cetak" ----------
 
-    /** Tiga baris kepala laporan: judul, periode, waktu cetak. */
-    private function exportHead(XlsxExport $x, string $title, Carbon $from, Carbon $to): void
-    {
-        $x->addRow(['Kafe Kaleng - '.$title], XlsxExport::S_TITLE);
-        $x->addRow(['Periode: '.$from->translatedFormat('d M Y').' s/d '.$to->translatedFormat('d M Y')], XlsxExport::S_NOTE);
-        $x->addRow(['Dicetak: '.now()->translatedFormat('d M Y H:i')], XlsxExport::S_NOTE);
-        $x->skipRow();
-    }
-
-    /** 'preview' (halaman pratinjau) atau 'xlsx' (unduh langsung); null = tampilan laporan biasa. */
+    /** 'preview' (halaman pratinjau), 'view' (PDF inline untuk pratinjau) atau 'pdf' (unduh); null = tampilan laporan biasa. */
     private function exportMode(Request $request): ?string
     {
         $m = $request->query('export');
 
-        return in_array($m, ['preview', 'xlsx'], true) ? $m : null;
+        return in_array($m, ['preview', 'view', 'pdf'], true) ? $m : null;
     }
 
-    private function exportOutput(string $mode, XlsxExport $x, string $name, string $route, string $title, Carbon $from, Carbon $to): View|BinaryFileResponse
+    private function exportOutput(string $mode, PdfReport $pdf, string $name, string $route, string $title, Carbon $from, Carbon $to): View|Response
     {
-        $file = sprintf('%s_%s_%s.xlsx', $name, $from->toDateString(), $to->toDateString());
+        $file = sprintf('%s_%s_%s.pdf', $name, $from->toDateString(), $to->toDateString());
         $query = ['from' => $from->toDateString(), 'to' => $to->toDateString()];
 
         if ($mode === 'preview') {
             return view('owner.report-preview', [
-                'title' => $title, 'sheet' => $x->preview(), 'file' => $file,
-                'backUrl' => route($route, $query), 'downloadUrl' => route($route, $query + ['export' => 'xlsx']),
+                'title' => $title, 'file' => $file,
+                'backUrl' => route($route, $query),
+                'pdfUrl' => route($route, $query + ['export' => 'view']),
+                'downloadUrl' => route($route, $query + ['export' => 'pdf']),
             ]);
         }
 
-        return response()->download($x->save(), $file, [
-            'Content-Type' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        ])->deleteFileAfterSend(true);
+        return response($pdf->output(), 200, [
+            'Content-Type' => 'application/pdf',
+            'Content-Disposition' => ($mode === 'pdf' ? 'attachment' : 'inline').'; filename="'.$file.'"',
+            'Cache-Control' => 'private, no-store',
+        ]);
     }
 
-    private function buildSales($rows, array $sum, Carbon $from, Carbon $to): XlsxExport
+    private function money(int|float $n): string
     {
-        $x = new XlsxExport('Penjualan');
-        $x->setWidths([22, 14, 16, 16, 22]);
-        $this->exportHead($x, 'Laporan Penjualan per Hari', $from, $to);
-
-        $x->addRow(['Tanggal', 'Transaksi', 'Item terjual', 'Diskon (Rp)', 'Penjualan bersih (Rp)'], XlsxExport::S_HEAD);
-        $first = $x->nextRow();
-        foreach ($rows as $r) {
-            $x->addRow([$r->date, (int) $r->count, (int) $r->items, (int) $r->discount, (int) $r->total],
-                [XlsxExport::S_TEXT, XlsxExport::S_INT, XlsxExport::S_INT, XlsxExport::S_INT, XlsxExport::S_INT]);
-        }
-        if ($rows->isEmpty()) {
-            $x->addRow(['Tidak ada penjualan lunas pada rentang ini.', null, null, null, null], XlsxExport::S_TEXT);
-        }
-        $last = $x->nextRow() - 1;
-
-        $t = $x->nextRow();
-        $x->addRow([
-            'Total',
-            ['f' => "SUM(B{$first}:B{$last})", 'v' => $sum['count']],
-            ['f' => "SUM(C{$first}:C{$last})", 'v' => (int) $rows->sum('items')],
-            ['f' => "SUM(D{$first}:D{$last})", 'v' => $sum['discount']],
-            ['f' => "SUM(E{$first}:E{$last})", 'v' => $sum['total']],
-        ], [XlsxExport::S_TOTAL_TEXT, XlsxExport::S_TOTAL_INT, XlsxExport::S_TOTAL_INT, XlsxExport::S_TOTAL_INT, XlsxExport::S_TOTAL_INT]);
-
-        $x->skipRow();
-        $x->addRow(['Rata-rata per transaksi (Rp)', null, null, null, ['f' => "IF(B{$t}=0,0,INT(E{$t}/B{$t}))", 'v' => $sum['avg']]],
-            [XlsxExport::S_LABEL, 0, 0, 0, XlsxExport::S_INT]);
-
-        return $x;
+        return 'Rp '.number_format($n, 0, ',', '.');
     }
 
-    private function buildProfit($rows, array $pl, Carbon $from, Carbon $to): XlsxExport
+    private function pdfMeta(Carbon $from, Carbon $to): array
+    {
+        return [
+            'Periode: '.$from->translatedFormat('d M Y').' s/d '.$to->translatedFormat('d M Y'),
+            'Dicetak: '.now()->translatedFormat('d M Y, H:i'),
+        ];
+    }
+
+    private function buildSales($rows, array $sum, Carbon $from, Carbon $to): PdfReport
+    {
+        $pdf = new PdfReport('Laporan Penjualan per Hari', $this->pdfMeta($from, $to));
+
+        if ($rows->isEmpty()) {
+            $pdf->empty('Tidak ada penjualan lunas pada rentang ini.');
+
+            return $pdf;
+        }
+
+        $pdf->table(
+            [['Tanggal', 2.4, 'l'], ['Transaksi', 1.2, 'r'], ['Item terjual', 1.3, 'r'], ['Diskon (Rp)', 1.5, 'r'], ['Penjualan bersih (Rp)', 2.0, 'r']],
+            $rows->map(fn ($r) => [
+                $r->date,
+                number_format($r->count, 0, ',', '.'),
+                number_format($r->items, 0, ',', '.'),
+                $r->discount ? number_format($r->discount, 0, ',', '.') : '-',
+                number_format($r->total, 0, ',', '.'),
+            ])->all(),
+            ['Total', number_format($sum['count'], 0, ',', '.'), number_format($rows->sum('items'), 0, ',', '.'), number_format($sum['discount'], 0, ',', '.'), number_format($sum['total'], 0, ',', '.')],
+        );
+
+        return $pdf;
+    }
+
+    private function buildProfit($rows, array $pl, Carbon $from, Carbon $to): PdfReport
     {
         $net = $pl['gross'] - $pl['discount'];
         $profit = $net - $pl['cogs'];
-        $margin = $net > 0 ? round($profit / $net, 3) : 0;
+        $margin = $net > 0 ? round($profit / $net * 100, 1) : 0;
 
-        $x = new XlsxExport('Laba Kotor');
-        $x->setWidths([36, 12, 22, 20, 22]);
-        $this->exportHead($x, 'Laporan Laba Kotor', $from, $to);
+        $pdf = new PdfReport('Laporan Laba Kotor', $this->pdfMeta($from, $to));
 
-        $x->addRow(['Menu', 'Terjual', 'Penjualan kotor (Rp)', 'HPP (Rp)', 'Laba kotor menu (Rp)'], XlsxExport::S_HEAD);
-        $first = $x->nextRow();
-        foreach ($rows as $r) {
-            $n = $x->nextRow();
-            $x->addRow([$r->name, (int) $r->qty, (int) round($r->revenue), (int) round($r->cogs), ['f' => "C{$n}-D{$n}", 'v' => (int) round($r->revenue) - (int) round($r->cogs)]],
-                [XlsxExport::S_TEXT, XlsxExport::S_INT, XlsxExport::S_INT, XlsxExport::S_INT, XlsxExport::S_INT]);
-        }
         if ($rows->isEmpty()) {
-            $x->addRow(['Tidak ada penjualan lunas pada rentang ini.', null, null, null, null], XlsxExport::S_TEXT);
+            $pdf->empty('Tidak ada penjualan lunas pada rentang ini.');
+
+            return $pdf;
         }
-        $last = $x->nextRow() - 1;
 
-        $t = $x->nextRow();
-        $x->addRow([
-            'Total',
-            ['f' => "SUM(B{$first}:B{$last})", 'v' => (int) $rows->sum('qty')],
-            ['f' => "SUM(C{$first}:C{$last})", 'v' => $pl['gross']],
-            ['f' => "SUM(D{$first}:D{$last})", 'v' => $pl['cogs']],
-            ['f' => "SUM(E{$first}:E{$last})", 'v' => $pl['gross'] - $pl['cogs']],
-        ], [XlsxExport::S_TOTAL_TEXT, XlsxExport::S_TOTAL_INT, XlsxExport::S_TOTAL_INT, XlsxExport::S_TOTAL_INT, XlsxExport::S_TOTAL_INT]);
+        $pdf->table(
+            [['Menu', 3.2, 'l'], ['Terjual', 1.1, 'r'], ['Penjualan kotor (Rp)', 1.8, 'r'], ['HPP (Rp)', 1.5, 'r'], ['Margin (Rp)', 1.6, 'r']],
+            $rows->map(fn ($r) => [
+                $r->name,
+                number_format($r->qty, 0, ',', '.'),
+                number_format($r->revenue, 0, ',', '.'),
+                number_format($r->cogs, 0, ',', '.'),
+                number_format($r->revenue - $r->cogs, 0, ',', '.'),
+            ])->all(),
+            ['Total', number_format($rows->sum('qty'), 0, ',', '.'), number_format($rows->sum('revenue'), 0, ',', '.'), number_format($rows->sum('cogs'), 0, ',', '.'), number_format($rows->sum('revenue') - $rows->sum('cogs'), 0, ',', '.')],
+        );
 
-        // Ringkasan laba kotor: nilai diskon berasal dari tabel transaksi (bukan dari per menu).
-        $x->skipRow();
-        $x->addRow(['Ringkasan Laba Kotor'], XlsxExport::S_LABEL);
-        $g = $x->addRow(['Penjualan kotor', null, ['f' => "C{$t}", 'v' => $pl['gross']]], [XlsxExport::S_TEXT, XlsxExport::S_TEXT, XlsxExport::S_INT]);
-        $d = $x->addRow(['Diskon diberikan', null, $pl['discount']], [XlsxExport::S_TEXT, XlsxExport::S_TEXT, XlsxExport::S_INT]);
-        $n = $x->addRow(['Penjualan bersih (setelah diskon)', null, ['f' => "C{$g}-C{$d}", 'v' => $net]], [XlsxExport::S_TEXT, XlsxExport::S_TEXT, XlsxExport::S_INT]);
-        $h = $x->addRow(['HPP (biaya bahan)', null, ['f' => "D{$t}", 'v' => $pl['cogs']]], [XlsxExport::S_TEXT, XlsxExport::S_TEXT, XlsxExport::S_INT]);
-        $p = $x->addRow(['Laba kotor', null, ['f' => "C{$n}-C{$h}", 'v' => $profit]], [XlsxExport::S_TOTAL_TEXT, XlsxExport::S_TOTAL_TEXT, XlsxExport::S_TOTAL_INT]);
-        $x->addRow(['Margin laba kotor', null, ['f' => "IF(C{$n}>0,C{$p}/C{$n},0)", 'v' => $margin]], [XlsxExport::S_TEXT, XlsxExport::S_TEXT, XlsxExport::S_PCT]);
+        $pdf->heading('Ringkasan laba kotor');
+        $pdf->keyValue([
+            ['Penjualan kotor', $this->money($pl['gross'])],
+            ['Diskon diberikan', '- '.$this->money($pl['discount'])],
+            ['Penjualan bersih', $this->money($net)],
+            ['HPP (biaya bahan)', '- '.$this->money($pl['cogs'])],
+            ['Laba kotor', $this->money($profit), true],
+            ['Margin laba kotor', number_format($margin, 1, ',', '.').'%'],
+        ]);
 
-        $x->skipRow();
-        $x->addRow(['Catatan: angka per menu sebelum diskon. Menu tanpa resep dihitung HPP Rp 0.'], XlsxExport::S_NOTE);
-
-        return $x;
+        return $pdf;
     }
 
-    private function buildStock($rows, Carbon $from, Carbon $to): XlsxExport
+    private function buildStock($rows, Carbon $from, Carbon $to): PdfReport
     {
-        $x = new XlsxExport('Stok');
-        $x->setWidths([30, 12, 14, 14, 16, 14, 14]);
-        $this->exportHead($x, 'Laporan Stok', $from, $to);
+        $fmt = fn ($n) => rtrim(rtrim(number_format($n, 2, ',', '.'), '0'), ',');
 
-        $x->addRow(['Bahan', 'Satuan', 'Masuk', 'Keluar', 'Stok akhir', 'Minimum', 'Status'], XlsxExport::S_HEAD);
-        foreach ($rows as $r) {
-            $x->addRow([$r->name, $r->unit, (float) $r->in, (float) $r->out, (float) $r->stock_qty, (float) $r->min_stock, ucfirst($r->stock_status)],
-                [XlsxExport::S_TEXT, XlsxExport::S_CENTER, XlsxExport::S_DEC, XlsxExport::S_DEC, XlsxExport::S_DEC, XlsxExport::S_DEC, XlsxExport::S_CENTER]);
-        }
+        $pdf = new PdfReport('Laporan Stok', $this->pdfMeta($from, $to));
+
         if ($rows->isEmpty()) {
-            $x->addRow(['Belum ada bahan baku.', null, null, null, null, null, null], XlsxExport::S_TEXT);
+            $pdf->empty('Belum ada bahan baku.');
+
+            return $pdf;
         }
 
-        $x->skipRow();
-        $x->addRow(['Catatan: Masuk/Keluar = pergerakan stok pada periode; Stok akhir = stok saat laporan dicetak.'], XlsxExport::S_NOTE);
+        $pdf->table(
+            [['Bahan', 3.0, 'l'], ['Masuk', 1.5, 'r'], ['Keluar', 1.5, 'r'], ['Stok akhir', 1.8, 'r'], ['Minimum', 1.5, 'r'], ['Status', 1.3, 'c']],
+            $rows->map(fn ($r) => [
+                $r->name,
+                $fmt($r->in).' '.$r->unit,
+                $fmt($r->out).' '.$r->unit,
+                $fmt($r->stock_qty).' '.$r->unit,
+                $fmt($r->min_stock).' '.$r->unit,
+                ucfirst($r->stock_status),
+            ])->all(),
+        );
 
-        return $x;
+        return $pdf;
     }
 }
